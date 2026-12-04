@@ -328,13 +328,18 @@ async function runInstall() {
     console.log(`  -> 若未自动识别快捷方式，可使用以下命令启动客户端: ${getManualLaunchHint()}`);
   }
 
-  console.log('\n=== [4/4] 检查运行中窗口并尝试免重启热挂载 ===');
+  console.log('\n=== [4/4] 重启运行中 Sidecar 并免重启热挂载 ===');
+  const stoppedSidecars = await stopRunningSidecarRuntimes(path.join(paths.dataDir, 'runtime'));
+  if (stoppedSidecars > 0) {
+    console.log(`  -> 已平滑停止 ${stoppedSidecars} 个旧版 Sidecar 进程，等待宿主自动拉起新版...`);
+    await new Promise((r) => setTimeout(r, 1500));
+  }
   const hotRes = await syncRunningWindowsOverCdp('install', currentSettings, version, {
     knownDistrosFile: wslMetaFile,
   });
   if (hotRes.reachable && hotRes.updatedWindows > 0) {
     console.log(
-      `  -> 已实时挂载到 ${hotRes.updatedWindows} 个运行中的窗口（重启客户端后 Sidecar 监控工坊也将完整就绪）`
+      `  -> 已实时挂载到 ${hotRes.updatedWindows} 个运行中的窗口${stoppedSidecars > 0 ? '（新版 Sidecar 将自动接管）' : '（重启客户端后 Sidecar 监控工坊也将完整就绪）'}`
     );
   } else {
     console.log('  -> 请从桌面或开始菜单快捷方式重新打开一次 Antigravity 以激活输入框组件与右侧监控工坊');

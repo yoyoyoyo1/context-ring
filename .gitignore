@@ -4,3 +4,5 @@ Thumbs.db
 *.log
 *.tmp
 .wsl-distros.json
+.idea/
+output/

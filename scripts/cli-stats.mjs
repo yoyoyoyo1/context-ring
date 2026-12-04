@@ -74,6 +74,16 @@ async function runCli() {
     } else if (arg === '--footer-planning' && args[i + 1]) {
       const v = String(args[++i]).trim().toLowerCase();
       patch.showFooterPlanning = v === 'on' || v === 'true' || v === '1';
+    } else if (arg === '--footer-market' && args[i + 1]) {
+      const v = String(args[++i]).trim().toLowerCase();
+      patch.showFooterMarket = v === 'on' || v === 'true' || v === '1';
+    } else if (arg === '--market-placement' && args[i + 1]) {
+      patch.marketPlacement = String(args[++i]).trim().toLowerCase();
+    } else if (arg === '--desktop-bar' && args[i + 1]) {
+      const v = String(args[++i]).trim().toLowerCase();
+      patch.showDesktopBar = v === 'on' || v === 'true' || v === '1';
+    } else if (arg === '--pet-preset' && args[i + 1]) {
+      patch.petPreset = String(args[++i]).trim().toLowerCase();
     } else if (arg === '--rehydrate' && args[i + 1]) {
       rehydrateAction = String(args[++i]).trim().toLowerCase();
     } else if (arg === '--plan' && args[i + 1]) {

@@ -8,12 +8,24 @@ import {
   STYLE_MODES,
   COLOR_PALETTES,
   CONTEXT_LIMITS,
+  MARKET_PLACEMENTS,
+  WIDGET_KEYS,
+  DEFAULT_WIDGET_LAYOUTS,
+  THINKING_ANIMATIONS,
+  THINKING_MOTIONS,
+  PET_EXPRESSION_KEYS,
+  PET_PRESETS,
+  normalizePetExpressions,
   DEFAULT_SETTINGS,
   normalizeModelKey,
+  normalizeMarketPos,
+  normalizeWidgetLayouts,
+  sanitizeCustomThinkingMedia,
   normalizeSettings,
   resolveEffectiveContextLimit,
   createSettingsStore,
 } from '../lib/settings.mjs';
+import { buildDesktopBarPsScript, createDesktopBarManager } from '../lib/desktop-bar.mjs';
 import {
   extractConversationIdFromPath,
   resolveTranscriptFile,
@@ -73,6 +85,12 @@ import {
   isAntigravityHubTarget,
   buildInjectedSource,
 } from '../lib/cdp-host.mjs';
+import {
+  createMarketService,
+  parseTrendSeries,
+  parseKlineSeries,
+  evaluateMarketAlerts,
+} from '../lib/market-service.mjs';
 import { renderSidecarDashboardHtml } from '../lib/dashboard-ui.mjs';
 
 /**
@@ -100,14 +118,70 @@ test('settings: 3 种精选形态、旧形态平滑回退与按模型上下文�
     assert.equal(initial.showFooterQuota, true);
     assert.equal(initial.showFooterSpeed, true);
     assert.equal(initial.showFooterPlanning, true);
+    assert.equal(initial.showFooterMarket, true);
+    assert.equal(initial.marketPlacement, 'top-center');
+    assert.deepEqual(MARKET_PLACEMENTS, ['top-center', 'top-left', 'top-right', 'footer', 'custom']);
+    assert.deepEqual(normalizeMarketPos({ xPct: 5, yPct: -1 }), { xPct: 0.98, yPct: 0.005 });
     assert.equal(
-      store.set({ showFooterQuota: false, showFooterSpeed: false, showFooterPlanning: false }).showFooterQuota,
+      store.set({ marketPlacement: 'custom', marketPos: { xPct: 0.72, yPct: 0.15 } }).marketPlacement,
+      'custom'
+    );
+    assert.deepEqual(store.get().marketPos, { xPct: 0.72, yPct: 0.15 });
+    assert.equal(normalizeSettings({ marketPlacement: 'invalid' }).marketPlacement, 'top-center');
+    assert.deepEqual(WIDGET_KEYS, ['context', 'quota', 'speed', 'planning', 'market']);
+    assert.deepEqual(initial.widgetLayouts, normalizeWidgetLayouts(DEFAULT_WIDGET_LAYOUTS));
+    const afterLayout = store.set({
+      widgetLayouts: {
+        context: { mode: 'top-left', xPct: 0.24, yPct: 0.012 },
+        planning: { mode: 'custom', xPct: 0.85, yPct: 0.35 },
+      },
+    });
+    assert.equal(afterLayout.widgetLayouts.context.mode, 'top-left');
+    assert.equal(afterLayout.widgetLayouts.planning.mode, 'custom');
+    assert.equal(afterLayout.widgetLayouts.planning.xPct, 0.85);
+    assert.equal(afterLayout.widgetLayouts.market.mode, 'custom');
+    assert.equal(initial.lockWidgetPositions, true);
+    assert.equal(initial.enablePetCompanion, true);
+    assert.equal(initial.enableTelemetryEggs, true);
+    assert.equal(initial.showDesktopBar, true);
+    assert.deepEqual(PET_PRESETS, ['siamese', 'tieshankao']);
+    assert.equal(initial.petPreset, 'siamese');
+    assert.equal(normalizeSettings({ petPreset: 'invalid' }).petPreset, 'siamese');
+    assert.deepEqual(PET_EXPRESSION_KEYS, ['idle', 'thinking', 'success', 'fail']);
+    assert.deepEqual(initial.petExpressions, { idle: '', thinking: '', success: '', fail: '' });
+    const afterPet = store.set({
+      petExpressions: { success: 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==' },
+    });
+    assert.ok(afterPet.petExpressions.success.startsWith('data:image/gif;base64,'));
+    assert.equal(afterPet.petExpressions.fail, '');
+    assert.equal(store.set({ lockWidgetPositions: false, showDesktopBar: false, desktopBarPos: { x: 120, y: 40 } }).desktopBarPos.x, 120);
+    assert.deepEqual(THINKING_ANIMATIONS, ['tieshankao', 'coding', 'cat', 'rocket', 'custom', 'none']);
+    assert.deepEqual(THINKING_MOTIONS, ['bounce', 'run', 'spin', 'pulse']);
+    assert.equal(initial.thinkingAnimation, 'tieshankao');
+    assert.equal(store.set({ thinkingAnimation: 'basketball' }).thinkingAnimation, 'tieshankao');
+    assert.equal(store.set({ thinkingAnimation: 'coding', thinkingCustomText: '⛹️', thinkingCustomMotion: 'run' }).thinkingAnimation, 'coding');
+    assert.equal(sanitizeCustomThinkingMedia('javascript:alert(1)'), '');
+    assert.equal(sanitizeCustomThinkingMedia('https://example.com/a.gif'), 'https://example.com/a.gif');
+    store.reset();
+    assert.equal(
+      store.set({
+        showFooterQuota: false,
+        showFooterSpeed: false,
+        showFooterPlanning: false,
+        showFooterMarket: false,
+      }).showFooterQuota,
       false
     );
     assert.equal(store.get().showFooterSpeed, false);
     assert.equal(store.get().showFooterPlanning, false);
+    assert.equal(store.get().showFooterMarket, false);
     assert.equal(
-      store.set({ showFooterQuota: true, showFooterSpeed: true, showFooterPlanning: true }).showFooterPlanning,
+      store.set({
+        showFooterQuota: true,
+        showFooterSpeed: true,
+        showFooterPlanning: true,
+        showFooterMarket: true,
+      }).showFooterMarket,
       true
     );
 
@@ -299,6 +373,73 @@ test('transcript-parser: 精确解析扁平与嵌套 Token 字段、缓存命中
     assert.equal(updatedStats.steps.length, 3);
     assert.equal(updatedStats.steps[2].deltaTokens, 250500 - 201400);
     assert.equal(updatedStats.cacheHitRate, 98);
+    assert.equal(updatedStats.turns.length, 2);
+
+    // 验证超过 35 轮 / 数百步时 turns 目录完整保留全部轮次，且 /compact CHECKPOINT 后上下文立即回落
+    const longCid = '22222222-3333-4444-5555-666666666666';
+    const longDir = path.join(brainDir, longCid, '.system_generated', 'logs');
+    fs.mkdirSync(longDir, { recursive: true });
+    const longLog = path.join(longDir, 'transcript.jsonl');
+    const longLines = [];
+    let idxSeq = 1;
+    for (let t = 1; t <= 34; t++) {
+      longLines.push(
+        JSON.stringify({
+          step_index: idxSeq++,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          content: `<USER_REQUEST>第 ${t} 轮需求</USER_REQUEST>`,
+        })
+      );
+      const stepPerTurn = t >= 28 ? 18 : 4; // 后 7 轮共 126 步（超过旧 120 步窗口）
+      for (let s = 1; s <= stepPerTurn; s++) {
+        const isFirst = t === 1 && s === 1;
+        longLines.push(
+          JSON.stringify({
+            step_index: idxSeq++,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            model: 'gemini-4-carbon-medium',
+            input_tokens: isFirst ? 22000 : 3000,
+            cache_read_tokens: isFirst ? 0 : t * 13000 + s * 100,
+            output_tokens: 400,
+          })
+        );
+      }
+    }
+    // 第 35 轮：执行 /compact 生成 CHECKPOINT，尚未发送下一轮对话
+    longLines.push(
+      JSON.stringify({
+        step_index: idxSeq++,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+      })
+    );
+    longLines.push(
+      JSON.stringify({
+        step_index: idxSeq++,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        input_tokens: 3200,
+        cache_read_tokens: 445000,
+        output_tokens: 3600,
+        content: '# Resuming from a compaction\nSummary body...',
+      })
+    );
+    fs.writeFileSync(longLog, longLines.join('\n') + '\n', 'utf8');
+
+    const compactedUsage = parseTranscriptFile(longLog, longCid);
+    assert.equal(compactedUsage.turnCount, 35);
+    assert.equal(compactedUsage.turns.length, 35, '应完整保留全部 35 轮，不因最近 120 步截断而只剩 7 轮');
+    assert.equal(compactedUsage.turns[0].turn, 1);
+    assert.equal(compactedUsage.turns[34].turn, 35);
+    assert.equal(compactedUsage.turns[34].isCompact, true);
+    assert.equal(compactedUsage.isCompacted, true);
+    assert.equal(compactedUsage.isRunning, false);
+    assert.equal(compactedUsage.cacheReadTokens, 0);
+    assert.equal(compactedUsage.totalTokens, 22000 + 3600, '压缩完成后最新上下文应立即回落至系统基线+摘要大小');
+    assert.ok(compactedUsage.turns[34].deltaTokens < -400000, '压缩轮应记录大幅负向增量');
   });
 });
 
@@ -400,12 +541,21 @@ test('cdp-host & dashboard-ui: 目标识别、注入脚本语法合法性与工�
   assert.ok(injectedSource.includes('agy-context-ring-quota-host'));
   assert.ok(injectedSource.includes('agy-context-ring-speed-host'));
   assert.ok(injectedSource.includes('agy-context-ring-planning-host'));
+  assert.ok(injectedSource.includes('agy-context-ring-market-host'));
+  assert.ok(injectedSource.includes('agy-context-ring-market-float'));
+  assert.ok(injectedSource.includes('attachUniversalWidgetDrag'));
+  assert.ok(injectedSource.includes('modal-mkt-drag-stage'));
+  assert.ok(injectedSource.includes('buildThinkingAnimHtml'));
+  assert.ok(injectedSource.includes('think-anim-grid'));
   assert.ok(injectedSource.includes('mountOrUpdateFooterQuota'));
   assert.ok(injectedSource.includes('mountOrUpdateFooterSpeed'));
   assert.ok(injectedSource.includes('mountOrUpdateFooterPlanning'));
+  assert.ok(injectedSource.includes('mountOrUpdateFooterMarket'));
   assert.ok(injectedSource.includes('modal-toggle-footer-quota'));
   assert.ok(injectedSource.includes('modal-toggle-footer-speed'));
   assert.ok(injectedSource.includes('modal-toggle-footer-planning'));
+  assert.ok(injectedSource.includes('modal-toggle-footer-market'));
+  assert.ok(injectedSource.includes('buildMarketChartSvg'));
   assert.ok(injectedSource.includes('modal-planning-btn'));
   assert.ok(injectedSource.includes('plan-toggle-btn'));
   assert.ok(injectedSource.includes('step-picker'));
@@ -424,6 +574,7 @@ test('cdp-host & dashboard-ui: 目标识别、注入脚本语法合法性与工�
   assert.ok(injectedSource.includes('agy-context-ring-quota-tip'));
   assert.ok(injectedSource.includes('showQuotaTip'));
   assert.ok(injectedSource.includes('showPlanningTip'));
+  assert.ok(injectedSource.includes('showMarketTip'));
   assert.ok(injectedSource.includes('cr-gauge-track'));
   assert.ok(injectedSource.includes('agy-context-ring-settings-modal'));
   assert.ok(injectedSource.includes('getComposerCompactController'));
@@ -450,9 +601,18 @@ test('cdp-host & dashboard-ui: 目标识别、注入脚本语法合法性与工�
   assert.ok(html.includes('/api/rehydrate'));
   assert.ok(html.includes('/api/planning'));
   assert.ok(html.includes('/api/settings'));
+  assert.ok(html.includes('/api/market/snapshot'));
+  assert.ok(html.includes('/api/market/detail'));
+  assert.ok(html.includes('/api/market/search'));
+  assert.ok(html.includes('/api/market/watchlist'));
+  assert.ok(html.includes('/api/market/config'));
   assert.ok(html.includes('toggleFooterQuotaBtn'));
   assert.ok(html.includes('toggleFooterSpeedBtn'));
   assert.ok(html.includes('toggleFooterPlanningBtn'));
+  assert.ok(html.includes('toggleFooterMarketBtn'));
+  assert.ok(html.includes('mktDragStage'));
+  assert.ok(html.includes('thinkAnimGroup'));
+  assert.ok(html.includes('tabMarket'));
   assert.ok(html.includes('planningToggleBtn'));
   assert.ok(html.includes('/api/compact'));
 });
@@ -2086,4 +2246,470 @@ test('composer-widget (replay-fork): 选中历史步骤点击「分支继续」�
   assert.equal(navCalls[0].to, `/c/${forkedCid}`);
 
   sandbox.__CONTEXT_RING_CLEANUP__();
+});
+
+test('market-service: 指数/黄金/自选行情解析、分时与K线 MA 计算、五档盘口、搜索及异动提醒', async () => {
+  await withTempDir(async (tempDir) => {
+    let shouldFail = false;
+    const mockFetch = async (url) => {
+      if (shouldFail) {
+        throw new Error('network down');
+      }
+      if (url.includes('ulist.np/get')) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: {
+              diff: [
+                { f12: '000001', f13: 1, f14: '上证指数', f2: 3606.49, f3: 3.73, f4: 129.61, f15: 3610, f16: 3467, f17: 3482, f18: 3476.88 },
+                { f12: 'AU9999', f13: 118, f14: '黄金9999', f2: 782.0, f3: -0.26, f4: -2.0, f15: 787.5, f16: 775, f17: 785, f18: 784 },
+                { f12: '600519', f13: 1, f14: '贵州茅台', f2: 1472.36, f3: 0.23, f4: 3.36, f8: 0.32, f9: 21.41, f18: 1469 },
+                { f12: '300750', f13: 0, f14: '宁德时代', f2: 215.89, f3: 5.71, f4: 11.67, f8: 1.7, f9: 11.61, f18: 204.22 },
+              ],
+            },
+          }),
+        };
+      }
+      if (url.includes('stock/get')) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: {
+              f57: '600519', f58: '贵州茅台', f43: 1472.36, f44: 1481.41, f45: 1452.99, f46: 1469.99, f60: 1469,
+              f47: 39808, f48: 5849112431, f50: 0.81, f51: 1615.9, f52: 1322.1, f116: 1840570146048,
+              f31: 1473.68, f32: 2, f33: 1473.6, f34: 3, f35: 1473.03, f36: 2, f37: 1473, f38: 6, f39: 1472.36, f40: 2,
+              f19: 1472.32, f20: 1, f17: 1472.31, f18: 2, f15: 1472.3, f16: 2, f13: 1472.26, f14: 19, f11: 1472.25, f12: 7,
+            },
+          }),
+        };
+      }
+      if (url.includes('trends2/get')) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: {
+              preClose: 1469,
+              trends: [
+                '2026-11-27 09:30,1469.99,1469.99,1469.99,1469.99,491,72176509,1469.99',
+                '2026-11-27 09:31,1467.52,1472.36,1472.50,1465.00,583,85315254,1470.50',
+              ],
+            },
+          }),
+        };
+      }
+      if (url.includes('kline/get')) {
+        const klines = Array.from({ length: 6 }, (_, i) => {
+          const close = 100 + i;
+          return `2026-11-2${i + 1},${close - 1},${close},${close + 1},${close - 2},1000,100000,2.0,1.0,1.0,0.5`;
+        });
+        return { ok: true, json: async () => ({ data: { klines } }) };
+      }
+      if (url.includes('suggest/get')) {
+        return {
+          ok: true,
+          json: async () => ({
+            QuotationCodeTable: {
+              Data: [
+                { Code: '000001', Name: '平安银行', PinYin: 'PAYH', MktNum: '0', QuoteID: '0.000001', SecurityTypeName: '深A' },
+                { Code: 'AAPL', Name: '苹果', PinYin: 'PG', MktNum: '105', QuoteID: '105.AAPL', SecurityTypeName: '美股' },
+              ],
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+
+    const svc = createMarketService({ dataDir: tempDir, fetchImpl: mockFetch });
+    const snap = await svc.getSnapshot({ force: true });
+    assert.equal(snap.ok, true);
+    assert.equal(snap.indices[0].name, '上证指数');
+    assert.equal(snap.gold[0].secid, '118.AU9999');
+    assert.equal(snap.watchlist.length, 2);
+    assert.equal(snap.alerts.length, 1);
+    assert.equal(snap.alerts[0].code, '300750');
+
+    // 搜索过滤非 A股/黄金标的
+    const searchRes = await svc.searchSymbols('平安');
+    assert.equal(searchRes.length, 1);
+    assert.equal(searchRes[0].secid, '0.000001');
+
+    // 自选增删持久化 + 置顶重置
+    svc.addWatchlistItem(searchRes[0]);
+    assert.equal(svc.getConfig().watchlist.length, 3);
+    svc.setConfig({ pinnedSecid: '0.000001' });
+    assert.equal(svc.getConfig().pinnedSecid, '0.000001');
+    svc.removeWatchlistItem('0.000001');
+    assert.equal(svc.getConfig().pinnedSecid, '1.000001');
+
+    // 清空自选后不会回弹默认列表
+    svc.removeWatchlistItem('1.600519');
+    svc.removeWatchlistItem('0.300750');
+    assert.deepEqual(svc.getConfig().watchlist, []);
+
+    // 详情 + 五档盘口 + 分时/K线 MA5
+    const det = await svc.getDetail('1.600519', '1d');
+    assert.equal(det.chartType, 'trend');
+    assert.equal(det.series.length, 2);
+    assert.equal(det.orderBook.asks[4].price, 1472.36);
+    assert.equal(det.orderBook.bids[0].price, 1472.32);
+
+    const kDet = await svc.getDetail('1.600519', '101');
+    assert.equal(kDet.chartType, 'kline');
+    assert.equal(kDet.series[4].ma5, 102);
+
+    // 断网时优雅降级返回最近缓存快照
+    shouldFail = true;
+    const staleSnap = await svc.getSnapshot({ force: true });
+    assert.equal(staleSnap.stale, true);
+    assert.equal(staleSnap.indices[0].price, 3606.49);
+
+    // 单独验证纯解析与异动评估工具函数
+    assert.equal(parseTrendSeries(['2026-11-27 09:30,10,10.5,11,9.5,100,1000,10.2'], 10)[0].changePct, 5);
+    assert.equal(parseKlineSeries(['2026-11-27,10,11,12,9,100,1000,3,10,1,0.5']).length, 1);
+    assert.equal(evaluateMarketAlerts([{ secid: '1.600519', code: '600519', name: '茅台', price: 1500, changePct: 2.5 }], { alertsEnabled: true, alertThresholdPct: 3 }).length, 0);
+  });
+});
+
+test('renderer stream thinking animation: 在对话思考 / steps 状态栏同步渲染并支持无痕卸载', () => {
+  const createCls = () => {
+    const set = new Set();
+    return {
+      add: (...xs) => xs.forEach((x) => set.add(x)),
+      remove: (...xs) => xs.forEach((x) => set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (set.has(x) ? set.delete(x) : set.add(x)) : f ? set.add(x) : set.delete(x)),
+      contains: (x) => set.has(x),
+      [Symbol.iterator]: () => set[Symbol.iterator](),
+    };
+  };
+  const makeEl = (tag) => {
+    const attrs = new Map();
+    let rawCls = '';
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      nodeType: 1,
+      id: '',
+      get className() { return Array.from(this.classList).join(' '); },
+      set className(v) {
+        rawCls = String(v || '');
+        Array.from(this.classList).forEach((c) => this.classList.remove(c));
+        rawCls.split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+      },
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: null,
+      textContent: '',
+      innerHTML: '',
+      classList: createCls(),
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'id') this.id = String(v);
+        if (k === 'class') String(v).split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+      insertBefore(c, r) { c.parentElement = this; const idx = r ? this.children.indexOf(r) : -1; if (idx >= 0) this.children.splice(idx, 0, c); else this.children.push(c); return c; },
+      remove() { if (!this.parentElement) return; this.parentElement.children = this.parentElement.children.filter((x) => x !== this); this.parentElement = null; },
+      closest(s) {
+        let cur = this;
+        const parts = String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+        while (cur) {
+          if (parts.some((p) => matchSel(cur, p))) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+      getElementsByClassName(cls) {
+        const res = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (String(c.className || '').split(/\s+/).includes(cls) || c.classList.contains(cls)) res.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return res;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const res = [];
+        const parts = String(sel || '').split(',').map((x) => x.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (parts.some((p) => matchSel(c, p))) res.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return res;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 24, right: 100, bottom: 24 }),
+    };
+    return el;
+  };
+  const matchSel = (el, s) => {
+    if (s.includes(' ')) {
+      const [ancSel, descSel] = s.split(/\s+/, 2);
+      return matchSel(el, descSel) && Boolean(el.parentElement?.closest(ancSel));
+    }
+    if (s.startsWith('#')) return el.id === s.slice(1);
+    if (s.startsWith('.')) {
+      const c = s.slice(1);
+      return String(el.className || '').split(/\s+/).includes(c) || el.classList.contains(c);
+    }
+    const m = s.match(/^\[([^=\]]+)="([^"]+)"\]$/);
+    if (m) return el.getAttribute(m[1]) === m[2];
+    return false;
+  };
+
+  const head = makeEl('head');
+  const body = makeEl('body');
+  const latestTurn = makeEl('div');
+  latestTurn.setAttribute('data-turn-content', 'latest');
+  const toolBtn = makeEl('button');
+  toolBtn.setAttribute('data-testid', 'tool-group-collapsible');
+  const shimmer = makeEl('span');
+  shimmer.className = 'animate-shimmer-text';
+  toolBtn.appendChild(shimmer);
+  const stepChip = makeEl('button');
+  stepChip.setAttribute('data-testid', 'step-plan-chip');
+  stepChip.appendChild(makeEl('svg'));
+  const cancelBtn = makeEl('button');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  latestTurn.appendChild(toolBtn);
+  latestTurn.appendChild(stepChip);
+  body.appendChild(latestTurn);
+  body.appendChild(cancelBtn);
+
+  const sandbox = {
+    console, Math, Number, String, Boolean, Array, Object, Map, Set, JSON, Promise, Date, Event,
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const t = setInterval(fn, ms); t.unref?.(); return t; },
+    clearInterval,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: clearTimeout,
+    location: { pathname: '/' },
+    navigator: {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)', display: 'flex' }),
+    document: {
+      head, body,
+      documentElement: makeEl('html'),
+      createElement: (t) => makeEl(t),
+      getElementById: (id) => head.querySelector(`#${id}`) || body.querySelector(`#${id}`) || null,
+      getElementsByClassName: (cls) => body.getElementsByClassName(cls),
+      querySelector: (sel) => body.querySelector(sel),
+      querySelectorAll: (sel) => body.querySelectorAll(sel),
+      addEventListener() {}, removeEventListener() {}, hasFocus: () => true,
+    },
+    window: null,
+    __contextRingHost: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.innerWidth = 1280;
+  sandbox.innerHeight = 800;
+  sandbox.addEventListener = () => {};
+  sandbox.removeEventListener = () => {};
+
+  const source = buildInjectedSource({ ...DEFAULT_SETTINGS, thinkingAnimation: 'tieshankao' }, '1.1.0');
+  assert.ok(source.includes('__CONTEXT_RING_TIESHANKAO_SRC__') && source.includes('data:image/png;base64,'), '应内嵌无背景透明 tieshankao-cutout.png 动图');
+  vm.runInNewContext(source, sandbox);
+
+  const chipHost = stepChip.querySelector('.cr-stream-think-host');
+  const toolHost = toolBtn.querySelector('.cr-stream-think-host');
+  assert.ok(chipHost, '应固定挂载到最新回合的 step-plan-chip 状态芯片');
+  assert.ok(toolHost, '应固定挂载到最新回合的正在思考/执行状态行');
+  assert.equal(stepChip.classList.contains('cr-step-chip-animating'), true);
+  assert.ok(chipHost.innerHTML.includes('cr-tsk-cutout-img') && chipHost.innerHTML.includes('data:image/png;base64,'), '默认铁山靠模式应渲染透明抠图人物与律动动效');
+
+  const rocketSource = buildInjectedSource({ ...DEFAULT_SETTINGS, thinkingAnimation: 'rocket' }, '1.1.0');
+  assert.ok(rocketSource.includes('@keyframes cr-rkt-fly') && rocketSource.includes('cr-rkt-ship'), '火箭动画应包含升空起飞关键帧');
+  assert.ok(rocketSource.includes('@keyframes cr-run-ltr') && rocketSource.includes('cr-cat-runner'), '奔跑动画应包含从左到右奔跑关键帧');
+  vm.runInNewContext(rocketSource, sandbox);
+  const rktHost = stepChip.querySelector('.cr-stream-think-host');
+  assert.ok(rktHost && rktHost.innerHTML.includes('cr-rkt-ship'), '切换火箭模式应渲染火箭起飞动画');
+
+  sandbox.__CONTEXT_RING_CLEANUP__();
+  assert.equal(body.getElementsByClassName('cr-stream-think-host').length, 0, '清理后应完全移除流内思考动画节点');
+  assert.equal(stepChip.classList.contains('cr-step-chip-animating'), false);
+
+  // 切换到空闲已结束回合：应挂载待机小宠物与长思考完成勋章
+  cancelBtn.remove();
+  shimmer.classList.remove('animate-shimmer-text');
+  const workedBtn = makeEl('button');
+  workedBtn.setAttribute('data-testid', 'worked-for-collapsible');
+  workedBtn.textContent = '用时 2分15秒';
+  latestTurn.appendChild(workedBtn);
+  const idleSource = buildInjectedSource(
+    { ...DEFAULT_SETTINGS, thinkingAnimation: 'cat', enablePetCompanion: true, enableTelemetryEggs: true },
+    '1.1.0'
+  );
+  sandbox.__CONTEXT_RING_FORCE_RELOAD__ = true;
+  vm.runInNewContext(idleSource, sandbox);
+
+  const petEl = latestTurn.querySelector('.cr-pet-idle-host');
+  const medalEl = latestTurn.querySelector('.cr-long-think-medal');
+  assert.ok(petEl, '空闲态应在最新回合行挂载待机小宠物');
+  assert.ok(medalEl && medalEl.textContent.includes('辛苦回血'), '用时 >= 60s 应显示完成勋章');
+  sandbox.__CONTEXT_RING_CLEANUP__();
+  assert.equal(body.getElementsByClassName('cr-pet-idle-host').length, 0);
+  assert.equal(body.getElementsByClassName('cr-long-think-medal').length, 0);
+});
+
+test('desktop-bar: Windows 上下融合桌面宠物+运行任务悬浮条、失败/成功识别与脚本校验', async () => {
+  await withTempDir(async (tempDir) => {
+    const failLog = path.join(tempDir, 'fail.jsonl');
+    fs.writeFileSync(
+      failLog,
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>跑一下单测</USER_REQUEST>' }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { toolSummary: '执行测试' } }],
+          input_tokens: 100,
+          cache_read_tokens: 200,
+          output_tokens: 50,
+        }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: 'Command exited with code 1\nError' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    // 工具刚执行完尚未输出最终 PLANNER_RESPONSE 时仍处于运行中（防止后台会话条中途消失）
+    const midTurnFail = parseTranscriptFile(failLog, 'conv-fail-1');
+    assert.equal(midTurnFail.isRunning, true);
+    assert.equal(midTurnFail.taskState.outcome, 'running');
+
+    // 模型输出无 tool_calls 的最终收尾回复后，会话才真正结束并进入失败/成功完成态
+    fs.appendFileSync(
+      failLog,
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '单测运行失败，退出码 1',
+        input_tokens: 150,
+        cache_read_tokens: 200,
+        output_tokens: 40,
+      }) + '\n',
+      'utf8'
+    );
+    const failUsage = parseTranscriptFile(failLog, 'conv-fail-1');
+    assert.equal(failUsage.isRunning, false);
+    assert.equal(failUsage.taskState.outcome, 'fail');
+    assert.equal(failUsage.taskState.taskLabel, '运行: 执行测试');
+    assert.equal(failUsage.taskState.errorDetail, '退出码 1');
+
+    const okLog = path.join(tempDir, 'ok.jsonl');
+    fs.writeFileSync(
+      okLog,
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>构建项目</USER_REQUEST>' }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { toolSummary: '构建检查' } }],
+          input_tokens: 100,
+          cache_read_tokens: 200,
+          output_tokens: 50,
+        }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: 'Command exited with code 0' }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '构建已通过',
+          input_tokens: 140,
+          cache_read_tokens: 200,
+          output_tokens: 30,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const okUsage = parseTranscriptFile(okLog, 'conv-ok-1');
+    assert.equal(okUsage.isRunning, false);
+    assert.equal(okUsage.taskState.outcome, 'success');
+    assert.equal(okUsage.taskState.taskLabel, '运行: 构建检查');
+    assert.equal(okUsage.isSubagent, false);
+
+    const subLog = path.join(tempDir, 'subagent.jsonl');
+    fs.writeFileSync(
+      subLog,
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: 'Inspect preview image' }),
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 10, output_tokens: 5 }),
+      ].join('\n'),
+      'utf8'
+    );
+    assert.equal(parseTranscriptFile(subLog, 'conv-sub-1').isSubagent, true);
+
+    const ps = buildDesktopBarPsScript();
+    assert.ok(
+      ps.includes('Topmost="True"') &&
+        ps.includes('Begin-SmoothPointer') &&
+        ps.includes('/desktop-bar-state') &&
+        ps.includes('PetImage') &&
+        ps.includes('MoodHalo') &&
+        ps.includes('SessionsPanel') &&
+        ps.includes('recentSessions') &&
+        ps.includes('dismiss-session') &&
+        ps.includes('open-session') &&
+        ps.includes('restore-sessions') &&
+        !ps.includes('MarketText') &&
+        ps.includes('SpriteFrameCount') &&
+        ps.includes('Load-MoodMediaSpec') &&
+        ps.includes('System.Drawing') &&
+        ps.includes('CatKeyboardDeck') &&
+        ps.includes('GetAsyncKeyState') &&
+        ps.includes('PollKeyStates') &&
+        ps.includes('Set-ConnectedArmPath') &&
+        ps.includes('LeftArmOutline') &&
+        ps.includes('RightArmOutline') &&
+        ps.includes('MenuKeyboardBtn')
+    );
+
+    assert.ok(fs.existsSync(path.resolve('assets/pets/siamese-idle.gif')));
+    assert.ok(fs.existsSync(path.resolve('assets/pets/siamese-thinking.gif')));
+    assert.ok(fs.existsSync(path.resolve('assets/pets/siamese-success.gif')));
+    assert.ok(fs.existsSync(path.resolve('assets/pets/siamese-fail.gif')));
+
+    const spawnCalls = [];
+    let killed = false;
+    const mgr = createDesktopBarManager({
+      dataDir: tempDir,
+      platform: 'win32',
+      controlPort: 45678,
+      controlToken: 'test-token',
+      spawnImpl: (cmd, args) => {
+        spawnCalls.push({ cmd, args });
+        return {
+          killed: false,
+          kill() { this.killed = true; killed = true; },
+          on() {},
+        };
+      },
+    });
+
+    assert.equal(mgr.syncSettings({ enabled: true, showDesktopBar: false }), false);
+    assert.equal(spawnCalls.length, 0);
+
+    assert.equal(mgr.syncSettings({ enabled: true, showDesktopBar: true, desktopBarPos: { x: 300, y: 20 } }), true);
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(mgr.isRunning(), true);
+    const scriptFile = path.join(tempDir, 'runtime', 'desktop-bar.ps1');
+    assert.ok(fs.existsSync(scriptFile));
+    assert.equal(fs.readFileSync(scriptFile).subarray(0, 3).toString('hex'), 'efbbbf');
+
+    mgr.syncSettings({ enabled: true, showDesktopBar: false });
+    assert.equal(killed, true);
+    assert.equal(mgr.isRunning(), false);
+  });
 });
